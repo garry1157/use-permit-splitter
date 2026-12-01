@@ -161,14 +161,25 @@ HTML = """
     </form>
 
     <h3>處理准用證 PDF</h3>
-    <form method="post" enctype="multipart/form-data">
+    <form method="post" enctype="multipart/form-data" id="pdf-form">
       <div class="upload-box">
         <p><strong>選擇 PDF 檔案</strong>（可一次選多個）</p>
         <input type="file" name="pdfs" accept=".pdf" multiple required>
         <br>
-        <button type="submit">開始處理</button>
+        <button type="submit" id="submit-btn">開始處理</button>
+        <div id="loading" style="display:none; margin-top:16px; color:#1a73e8;">
+          ⏳ 處理中，請稍候…<br>
+          <span style="font-size:13px;color:#666;">OCR 掃描需要時間（每份准用證約 20–40 秒），請勿關閉頁面</span>
+        </div>
       </div>
     </form>
+    <script>
+    document.getElementById('pdf-form').addEventListener('submit', function() {
+      document.getElementById('submit-btn').disabled = true;
+      document.getElementById('submit-btn').textContent = '處理中…';
+      document.getElementById('loading').style.display = 'block';
+    });
+    </script>
 
     <div class="actions">
       <a class="btn btn-secondary" href="/download-excel">下載目前累積的 Excel</a>
@@ -284,10 +295,10 @@ def parse_date_from_text(text: str) -> str | None:
 
 def ocr_pages(pdf_path: str, page_indices: list[int]) -> list[str]:
     """對指定頁面做 OCR（0-based）"""
-    # pdf2image 的 page 是 1-based
     first = min(page_indices) + 1
     last = max(page_indices) + 1
-    images = convert_from_path(pdf_path, first_page=first, last_page=last, dpi=250)
+    # 降低 DPI 加快速度（仍足夠辨識）
+    images = convert_from_path(pdf_path, first_page=first, last_page=last, dpi=180)
     texts = []
     for img in images:
         text = pytesseract.image_to_string(img, lang="chi_tra+eng", config="--psm 6")

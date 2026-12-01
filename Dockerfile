@@ -18,5 +18,5 @@ RUN mkdir -p data tessdata uploads
 
 EXPOSE 5000
 
-# 使用 gunicorn，並讀取 Render 的 PORT
-CMD ["sh", "-c", "gunicorn --bind 0.0.0.0:${PORT:-5000} --workers 1 --timeout 120 app:app"]
+# 使用 gunicorn，並讀取 Render 的 PORT（延長 timeout 以應付 OCR）
+CMD ["sh", "-c", "gunicorn --bind 0.0.0.0:${PORT:-5000} --workers 1 --timeout 300 --graceful-timeout 60 app:app"]
