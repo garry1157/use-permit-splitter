@@ -360,16 +360,39 @@ def parse_date_from_text(text: str) -> str | None:
     return None
 
 
+import gc
+
 def ocr_pages(pdf_path: str, page_indices: list[int]) -> list[str]:
-    """對指定頁面做 OCR（0-based）"""
-    first = min(page_indices) + 1
-    last = max(page_indices) + 1
-    # 降低 DPI 加快速度（仍足夠辨識）
-    images = convert_from_path(pdf_path, first_page=first, last_page=last, dpi=180)
+    """對指定頁面做 OCR（低記憶體模式）"""
     texts = []
-    for img in images:
-        text = pytesseract.image_to_string(img, lang="chi_tra+eng", config="--psm 6")
+    for idx in page_indices:
+        page_num = idx + 1  # 1-based
+        # 低 DPI + 單頁處理，減少記憶體
+        images = convert_from_path(
+            pdf_path,
+            first_page=page_num,
+            last_page=page_num,
+            dpi=120,
+            thread_count=1,
+            grayscale=True,
+        )
+        if not images:
+            texts.append("")
+            continue
+        img = images[0]
+        # 縮小圖片以加快速度與減記憶體
+        w, h = img.size
+        if w > 1200:
+            img = img.resize((1200, int(h * 1200 / w)))
+        text = pytesseract.image_to_string(
+            img,
+            lang="chi_tra+eng",
+            config="--psm 6 --oem 1",
+        )
         texts.append(text)
+        # 立刻釋放
+        del img, images
+        gc.collect()
     return texts
 
 
@@ -487,24 +510,24 @@ def update_excel(permits: list[dict], upload_date: date) -> list[dict]:
     return results
 
 
-def process_pdf(pdf_path: str, original_name: str) -> tuple[list[dict], list[tuple[str, bytes]]]:
-    """處理一個 PDF，回傳 (permits_info, [(filename, pdf_bytes), ...])"""
+def process_pdf(pdf_path: str, original_name: str, progress_cb=None) -> tuple[list[dict], list[tuple[str, bytes]]]:
+    """處理一個 PDF（低記憶體）"""
     reader = PdfReader(pdf_path)
     total_pages = len(reader.pages)
-    if total_pages % 2 != 0:
-        # 允許奇數，但最後一頁忽略或警告
-        pass
-
     permits = []
     pdf_files = []
 
-    for i in range(0, total_pages - 1, 2):
+    num_permits = total_pages // 2
+    for n, i in enumerate(range(0, total_pages - 1, 2)):
+        if progress_cb:
+            progress_cb(n, num_permits)
+
         # 分割 PDF
         writer = PdfWriter()
         writer.add_page(reader.pages[i])
         writer.add_page(reader.pages[i + 1])
 
-        # OCR
+        # OCR（低記憶體）
         texts = ocr_pages(pdf_path, [i, i + 1])
         info = extract_permit_info(texts[0], texts[1])
 
@@ -512,11 +535,9 @@ def process_pdf(pdf_path: str, original_name: str) -> tuple[list[dict], list[tup
         year = info["issue_year"] or "XXXX"
         building = info["building"] or "未知大廈"
         lift = info["lift_no"] or "?"
-        # 清理檔名非法字元
         safe_building = re.sub(r'[\\/:*?"<>|]', "", building)
         filename = f"{year} {safe_building}L{lift}.pdf"
 
-        # 避免重複檔名
         base = filename
         counter = 1
         while any(f[0] == filename for f in pdf_files):
@@ -526,9 +547,14 @@ def process_pdf(pdf_path: str, original_name: str) -> tuple[list[dict], list[tup
         buf = io.BytesIO()
         writer.write(buf)
         pdf_files.append((filename, buf.getvalue()))
+        buf.close()
 
         info["filename"] = filename
         permits.append(info)
+
+        # 釋放
+        del writer, texts, info
+        gc.collect()
 
     return permits, pdf_files
 
@@ -575,7 +601,16 @@ def process_job(job_id, saved_files):
             })
 
             try:
-                permits, pdfs = process_pdf(tmp_path, orig_name)
+                def progress_cb(current, total):
+                    pct = 10 + int(70 * (idx + current / max(total, 1)) / max(total_files, 1))
+                    save_job(job_id, {
+                        "status": "running",
+                        "progress": min(pct, 84),
+                        "message": f"檔案 {idx+1}/{total_files}：第 {current+1}/{total} 份准用證",
+                        "detail": orig_name
+                    })
+
+                permits, pdfs = process_pdf(tmp_path, orig_name, progress_cb)
                 all_permits.extend(permits)
                 all_pdfs.extend(pdfs)
             except Exception as e:
@@ -585,6 +620,7 @@ def process_job(job_id, saved_files):
                     os.unlink(tmp_path)
                 except Exception:
                     pass
+                gc.collect()
 
         if not all_permits:
             save_job(job_id, {"status": "error", "progress": 100, "error": "未能從 PDF 中識別出任何准用證"})
