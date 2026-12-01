@@ -1,0 +1,533 @@
+#!/usr/bin/env python3
+"""
+准用證 PDF 處理網站
+- 上傳掃描 PDF，每 2 頁分割成一份准用證
+- 命名：年份 大廈名稱L機號.pdf （例：2026 重慶大廈L1.pdf）
+- 更新累積 Excel（Master list）
+- 提供 ZIP 下載（所有分割 PDF + 更新後的 Excel）
+"""
+
+import os
+import re
+import io
+import zipfile
+import tempfile
+from datetime import datetime, date
+from pathlib import Path
+
+from flask import Flask, request, send_file, render_template_string, flash, redirect, url_for
+from werkzeug.utils import secure_filename
+from pypdf import PdfReader, PdfWriter
+from pdf2image import convert_from_path
+import pytesseract
+from openpyxl import load_workbook
+from openpyxl.utils import get_column_letter
+
+# ============================================================
+# 設定
+# ============================================================
+BASE_DIR = Path(__file__).parent
+DATA_DIR = BASE_DIR / "data"
+TESSDATA_DIR = BASE_DIR / "tessdata"
+UPLOAD_DIR = BASE_DIR / "uploads"
+DATA_DIR.mkdir(exist_ok=True)
+UPLOAD_DIR.mkdir(exist_ok=True)
+
+EXCEL_PATH = DATA_DIR / "master.xlsx"
+
+import urllib.request
+
+def ensure_tessdata():
+    """確保中文 OCR 語言資料存在，若沒有就下載"""
+    chi_tra = TESSDATA_DIR / "chi_tra.traineddata"
+    if not chi_tra.exists():
+        TESSDATA_DIR.mkdir(parents=True, exist_ok=True)
+        print("正在下載中文 OCR 語言資料（約 56MB）...")
+        url = "https://github.com/tesseract-ocr/tessdata/raw/main/chi_tra.traineddata"
+        urllib.request.urlretrieve(url, chi_tra)
+        print("下載完成")
+    os.environ["TESSDATA_PREFIX"] = str(TESSDATA_DIR)
+
+ensure_tessdata()
+
+app = Flask(__name__)
+app.secret_key = "permit-split-key-2026"
+app.config["MAX_CONTENT_LENGTH"] = 200 * 1024 * 1024  # 200MB
+
+# ============================================================
+# HTML 模板
+# ============================================================
+HTML = """
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8">
+  <title>准用證分割與 Excel 更新</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", sans-serif;
+           background: #f4f6f8; margin: 0; padding: 20px; color: #222; }
+    .container { max-width: 860px; margin: 0 auto; background: white; padding: 28px;
+                 border-radius: 12px; box-shadow: 0 2px 12px rgba(0,0,0,.08); }
+    h1 { margin-top: 0; color: #1a3c6e; }
+    .upload-box { border: 2px dashed #c8ccd4; border-radius: 10px; padding: 40px; text-align: center;
+                  background: #fafbfc; margin: 20px 0; }
+    .upload-box:hover { border-color: #4a90d9; }
+    input[type=file] { margin: 12px 0; }
+    button, .btn { background: #1a73e8; color: white; border: none; padding: 12px 24px;
+                   border-radius: 6px; font-size: 16px; cursor: pointer; text-decoration: none; display: inline-block; }
+    button:hover, .btn:hover { background: #1557b0; }
+    .btn-secondary { background: #5f6368; }
+    .btn-secondary:hover { background: #3c4043; }
+    .flash { padding: 12px 16px; border-radius: 6px; margin: 12px 0; }
+    .flash.success { background: #e6f4ea; color: #137333; }
+    .flash.error { background: #fce8e6; color: #c5221f; }
+    .info { background: #e8f0fe; padding: 14px; border-radius: 8px; margin: 16px 0; font-size: 14px; }
+    table { width: 100%; border-collapse: collapse; margin-top: 16px; font-size: 14px; }
+    th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+    th { background: #f1f3f4; }
+    .actions { margin-top: 20px; display: flex; gap: 12px; flex-wrap: wrap; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>准用證 PDF 分割與 Excel 累積更新</h1>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% if messages %}
+        {% for cat, msg in messages %}
+          <div class="flash {{ cat }}">{{ msg }}</div>
+        {% endfor %}
+      {% endif %}
+    {% endwith %}
+
+    <div class="info">
+      <strong>功能說明：</strong><br>
+      1. 上傳掃描的准用證 PDF（每份准用證 2 頁）<br>
+      2. 自動分割、命名（例：<code>2026 重慶大廈L1.pdf</code>）<br>
+      3. 用 Location ID 更新 Excel 的 O、P、S 欄（S = 今日上傳日期）<br>
+      4. 找不到的 Location ID 會在最底新增一列（只填 I、J、N、O、P、S）<br>
+      5. Excel 會一直累積保存，不會每次重置<br>
+      6. 下載 ZIP（所有分割 PDF + 更新後的 Excel）
+    </div>
+
+    <h3>上傳 / 更換初始 Excel</h3>
+    <form method="post" action="/upload-excel" enctype="multipart/form-data" style="margin-bottom: 24px;">
+      <input type="file" name="excel" accept=".xlsx" required>
+      <button type="submit">上傳 Excel（會覆蓋目前累積檔）</button>
+      <p style="font-size:13px;color:#666;margin-top:6px;">第一次使用或想重置時上傳。之後所有更新都會累積在這份檔案上。</p>
+    </form>
+
+    <h3>處理准用證 PDF</h3>
+    <form method="post" enctype="multipart/form-data">
+      <div class="upload-box">
+        <p><strong>選擇 PDF 檔案</strong>（可一次選多個）</p>
+        <input type="file" name="pdfs" accept=".pdf" multiple required>
+        <br>
+        <button type="submit">開始處理</button>
+      </div>
+    </form>
+
+    <div class="actions">
+      <a class="btn btn-secondary" href="/download-excel">下載目前累積的 Excel</a>
+    </div>
+
+    {% if results %}
+    <h2>本次處理結果</h2>
+    <table>
+      <tr>
+        <th>檔名</th>
+        <th>Location ID</th>
+        <th>大廈</th>
+        <th>機號</th>
+        <th>到期日 (O)</th>
+        <th>5年檢 (P)</th>
+        <th>狀態</th>
+      </tr>
+      {% for r in results %}
+      <tr>
+        <td>{{ r.filename }}</td>
+        <td>{{ r.location_id or '-' }}</td>
+        <td>{{ r.building or '-' }}</td>
+        <td>{{ r.lift_no or '-' }}</td>
+        <td>{{ r.expiry or '-' }}</td>
+        <td>{{ r.five_year or '-' }}</td>
+        <td>{{ r.status }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+    <div class="actions">
+      <a class="btn" href="/download-zip">下載本次 ZIP（PDF + Excel）</a>
+    </div>
+    {% endif %}
+  </div>
+</body>
+</html>
+"""
+
+# ============================================================
+# 工具函式
+# ============================================================
+def normalize_location_id(loc_id: str) -> str:
+    if not loc_id:
+        return ""
+    s = str(loc_id).strip()
+    s = s.replace(" ", "").replace("　", "")
+    s = s.replace("－", "-").replace("﹣", "-").replace("–", "-").replace("—", "-")
+    return s.upper()
+
+
+def extract_building_name(text: str) -> str:
+    """從地址文字中抽出大廈名稱（優先中文，處理 OCR 空格）"""
+    # 把中文字之間的空格去掉
+    cleaned = re.sub(r"([\u4e00-\u9fff])\s+([\u4e00-\u9fff])", r"\1\2", text)
+    cleaned = re.sub(r"([\u4e00-\u9fff])\s+([\u4e00-\u9fff])", r"\1\2", cleaned)
+
+    # 優先在「地址」後面找
+    addr_m = re.search(r"地址(.{0,80})", cleaned)
+    search_text = addr_m.group(1) if addr_m else cleaned
+
+    pattern = r"([\u4e00-\u9fff]{2,15}(?:大廈|樓|中心|邨|苑|閣|公寓|花園|廣場|酒店|書院|小學|中學|醫院|署|所))"
+    matches = re.findall(pattern, search_text)
+    if matches:
+        # 排除「機電工程署」這類抬頭，並清理開頭的「號」
+        filtered = []
+        for m in matches:
+            if "工程署" in m or "機電" in m:
+                continue
+            # 去掉開頭的「號」或數字
+            m = re.sub(r"^[0-9號至]+", "", m)
+            if len(m) >= 2:
+                filtered.append(m)
+        if filtered:
+            return max(filtered, key=len)
+        return max(matches, key=len)
+
+    # fallback 英文
+    eng = re.search(r"([A-Z][A-Z\s]+(?:MANSIONS|BUILDING|CENTRE|CENTER|PLAZA|TOWER|HOUSE))", text, re.I)
+    if eng:
+        return eng.group(1).title().replace("  ", " ")
+    return ""
+
+
+def parse_date_from_text(text: str) -> str | None:
+    """從 OCR 文字抽出日期，回傳 YYYY-MM-DD"""
+    t = re.sub(r"\s+", " ", text)
+    patterns = [
+        r"(\d{1,2})\s*[/\-]\s*(\d{1,2})\s*[/\-]\s*(\d{4})",
+        r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日?",
+        r"(\d{1,2})\s+([A-Za-z]+)\s*,?\s*(\d{4})",
+    ]
+    for pat in patterns:
+        for m in re.finditer(pat, t, re.I):
+            g = m.groups()
+            try:
+                if "年" in pat:
+                    y, mo, d = int(g[0]), int(g[1]), int(g[2])
+                elif g[1].isalpha():
+                    months = {"january":1,"february":2,"march":3,"april":4,"may":5,"june":6,
+                              "july":7,"august":8,"september":9,"october":10,"november":11,"december":12,
+                              "dec":12,"jan":1,"feb":2,"mar":3,"apr":4,"jun":6,"jul":7,"aug":8,"sep":9,"oct":10,"nov":11}
+                    d, mo, y = int(g[0]), months.get(g[1].lower()[:3], 0), int(g[2])
+                    if mo == 0:
+                        continue
+                else:
+                    d, mo, y = int(g[0]), int(g[1]), int(g[2])
+                if 2000 <= y <= 2100 and 1 <= mo <= 12 and 1 <= d <= 31:
+                    return f"{y:04d}-{mo:02d}-{d:02d}"
+            except Exception:
+                continue
+    return None
+
+
+def ocr_pages(pdf_path: str, page_indices: list[int]) -> list[str]:
+    """對指定頁面做 OCR（0-based）"""
+    # pdf2image 的 page 是 1-based
+    first = min(page_indices) + 1
+    last = max(page_indices) + 1
+    images = convert_from_path(pdf_path, first_page=first, last_page=last, dpi=250)
+    texts = []
+    for img in images:
+        text = pytesseract.image_to_string(img, lang="chi_tra+eng", config="--psm 6")
+        texts.append(text)
+    return texts
+
+
+def extract_permit_info(front_text: str, back_text: str) -> dict:
+    """從正反面 OCR 文字抽出資料"""
+    info = {
+        "location_id": "",
+        "lift_no": "",
+        "building": "",
+        "issue_year": "",
+        "expiry": "",
+        "five_year": "",
+    }
+
+    # 清理中文標籤的空格，方便匹配
+    front_clean = re.sub(r"([\u4e00-\u9fff])\s+([\u4e00-\u9fff])", r"\1\2", front_text)
+    front_clean = re.sub(r"([\u4e00-\u9fff])\s+([\u4e00-\u9fff])", r"\1\2", front_clean)
+
+    # Location ID
+    loc_m = re.search(r"(\d{6,7})\s*[-－﹣–—]\s*(\d{3})", front_text)
+    if loc_m:
+        info["location_id"] = f"{loc_m.group(1)}-{loc_m.group(2)}"
+
+    # Lift No
+    lift_m = re.search(r"(?:升降機編號|Lift\s*No\.?|機號)[^\dA-Z]*([A-Z]?\d{1,3})", front_clean, re.I)
+    if lift_m:
+        info["lift_no"] = lift_m.group(1).strip()
+
+    # 大廈名稱
+    info["building"] = extract_building_name(front_text)
+
+    # 日期 - 更寬鬆的匹配（允許中間有奇怪字元）
+    date_matches = list(re.finditer(r"(\d{1,2})\s*[^0-9A-Za-z\u4e00-\u9fff]{0,3}\s*(\d{1,2})\s*[^0-9A-Za-z\u4e00-\u9fff]{0,3}\s*(\d{4})", front_text))
+    dates = []
+    for m in date_matches:
+        try:
+            d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if 2000 <= y <= 2100 and 1 <= mo <= 12 and 1 <= d <= 31:
+                dates.append(f"{y:04d}-{mo:02d}-{d:02d}")
+        except Exception:
+            pass
+
+    if len(dates) >= 2:
+        info["expiry"] = dates[0]
+        info["issue_year"] = dates[1][:4]
+    elif len(dates) == 1:
+        info["expiry"] = dates[0]
+        info["issue_year"] = dates[0][:4]
+
+    # 5年檢
+    five = parse_date_from_text(back_text)
+    if five:
+        info["five_year"] = five
+    else:
+        m = re.search(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})", back_text)
+        if m:
+            info["five_year"] = f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+
+    return info
+
+
+def update_excel(permits: list[dict], upload_date: date) -> list[dict]:
+    """更新累積的 Excel，回傳每筆的狀態"""
+    if not EXCEL_PATH.exists():
+        raise FileNotFoundError("找不到 master.xlsx，請先放置初始 Excel 到 data/ 資料夾")
+
+    wb = load_workbook(EXCEL_PATH)
+    ws = wb["Master list"]
+
+    # 建立 Location ID 對應列號（從第 3 列開始）
+    loc_to_row = {}
+    for row in range(3, ws.max_row + 1):
+        cell_val = ws.cell(row, 14).value  # Column N
+        if cell_val:
+            norm = normalize_location_id(str(cell_val))
+            if norm:
+                loc_to_row[norm] = row
+
+    results = []
+    next_new_row = ws.max_row + 1
+
+    for p in permits:
+        norm_id = normalize_location_id(p["location_id"])
+        status = ""
+        if norm_id and norm_id in loc_to_row:
+            row = loc_to_row[norm_id]
+            # 更新 O, P, S
+            if p["expiry"]:
+                ws.cell(row, 15).value = p["expiry"]  # O
+            if p["five_year"]:
+                ws.cell(row, 16).value = p["five_year"]  # P
+            ws.cell(row, 19).value = upload_date.strftime("%Y-%m-%d")  # S
+            status = "已更新"
+        else:
+            # 新增一列
+            row = next_new_row
+            next_new_row += 1
+            # 只填 I, J, N, O, P, S
+            ws.cell(row, 9).value = p["building"] or ""          # I 大廈
+            ws.cell(row, 10).value = p["lift_no"] or ""          # J 機號
+            ws.cell(row, 14).value = p["location_id"] or ""      # N Location ID
+            if p["expiry"]:
+                ws.cell(row, 15).value = p["expiry"]             # O
+            if p["five_year"]:
+                ws.cell(row, 16).value = p["five_year"]          # P
+            ws.cell(row, 19).value = upload_date.strftime("%Y-%m-%d")  # S
+            status = "新增列"
+            if norm_id:
+                loc_to_row[norm_id] = row
+
+        p["status"] = status
+        results.append(p)
+
+    wb.save(EXCEL_PATH)
+    return results
+
+
+def process_pdf(pdf_path: str, original_name: str) -> tuple[list[dict], list[tuple[str, bytes]]]:
+    """處理一個 PDF，回傳 (permits_info, [(filename, pdf_bytes), ...])"""
+    reader = PdfReader(pdf_path)
+    total_pages = len(reader.pages)
+    if total_pages % 2 != 0:
+        # 允許奇數，但最後一頁忽略或警告
+        pass
+
+    permits = []
+    pdf_files = []
+
+    for i in range(0, total_pages - 1, 2):
+        # 分割 PDF
+        writer = PdfWriter()
+        writer.add_page(reader.pages[i])
+        writer.add_page(reader.pages[i + 1])
+
+        # OCR
+        texts = ocr_pages(pdf_path, [i, i + 1])
+        info = extract_permit_info(texts[0], texts[1])
+
+        # 命名
+        year = info["issue_year"] or "XXXX"
+        building = info["building"] or "未知大廈"
+        lift = info["lift_no"] or "?"
+        # 清理檔名非法字元
+        safe_building = re.sub(r'[\\/:*?"<>|]', "", building)
+        filename = f"{year} {safe_building}L{lift}.pdf"
+
+        # 避免重複檔名
+        base = filename
+        counter = 1
+        while any(f[0] == filename for f in pdf_files):
+            filename = f"{year} {safe_building}L{lift}_{counter}.pdf"
+            counter += 1
+
+        buf = io.BytesIO()
+        writer.write(buf)
+        pdf_files.append((filename, buf.getvalue()))
+
+        info["filename"] = filename
+        permits.append(info)
+
+    return permits, pdf_files
+
+
+# ============================================================
+# 路由
+# ============================================================
+@app.route("/", methods=["GET", "POST"])
+def index():
+    results = None
+    if request.method == "POST":
+        files = request.files.getlist("pdfs")
+        if not files or all(f.filename == "" for f in files):
+            flash("請選擇至少一個 PDF 檔案", "error")
+            return redirect(url_for("index"))
+
+        all_permits = []
+        all_pdfs = []
+        upload_date = date.today()
+
+        try:
+            for f in files:
+                if not f.filename.lower().endswith(".pdf"):
+                    continue
+                tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".pdf")
+                f.save(tmp.name)
+                tmp.close()
+
+                permits, pdfs = process_pdf(tmp.name, f.filename)
+                all_permits.extend(permits)
+                all_pdfs.extend(pdfs)
+                os.unlink(tmp.name)
+
+            if not all_permits:
+                flash("未能從 PDF 中識別出任何准用證", "error")
+                return redirect(url_for("index"))
+
+            # 更新 Excel（累積）
+            updated = update_excel(all_permits, upload_date)
+
+            # 暫存本次結果供下載
+            session_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+            session_dir = UPLOAD_DIR / session_id
+            session_dir.mkdir(exist_ok=True)
+
+            # 存 PDF
+            for name, data in all_pdfs:
+                (session_dir / name).write_bytes(data)
+
+            # 存 Excel 副本
+            import shutil
+            shutil.copy(EXCEL_PATH, session_dir / "准用證到期日及預檢表提交日期_已更新.xlsx")
+
+            # 記錄 session
+            app.config["LAST_SESSION"] = session_id
+            results = updated
+            flash(f"成功處理 {len(updated)} 份准用證，Excel 已累積更新", "success")
+
+        except Exception as e:
+            flash(f"處理失敗：{str(e)}", "error")
+            import traceback
+            traceback.print_exc()
+
+    return render_template_string(HTML, results=results)
+
+
+@app.route("/upload-excel", methods=["POST"])
+def upload_excel():
+    f = request.files.get("excel")
+    if not f or not f.filename.lower().endswith(".xlsx"):
+        flash("請選擇 .xlsx 檔案", "error")
+        return redirect(url_for("index"))
+    try:
+        f.save(EXCEL_PATH)
+        flash("Excel 已上傳並設為目前累積檔案", "success")
+    except Exception as e:
+        flash(f"上傳失敗：{str(e)}", "error")
+    return redirect(url_for("index"))
+
+
+@app.route("/download-zip")
+def download_zip():
+    session_id = app.config.get("LAST_SESSION")
+    if not session_id:
+        flash("沒有可下載的結果", "error")
+        return redirect(url_for("index"))
+
+    session_dir = UPLOAD_DIR / session_id
+    if not session_dir.exists():
+        flash("結果已過期", "error")
+        return redirect(url_for("index"))
+
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for p in session_dir.iterdir():
+            zf.write(p, p.name)
+    zip_buf.seek(0)
+
+    return send_file(
+        zip_buf,
+        as_attachment=True,
+        download_name=f"准用證分割_{session_id}.zip",
+        mimetype="application/zip",
+    )
+
+
+@app.route("/download-excel")
+def download_excel():
+    if not EXCEL_PATH.exists():
+        flash("尚未有 Excel 檔案", "error")
+        return redirect(url_for("index"))
+    return send_file(
+        EXCEL_PATH,
+        as_attachment=True,
+        download_name="准用證到期日及預檢表提交日期_累積.xlsx",
+    )
+
+
+if __name__ == "__main__":
+    print(f"Excel 路徑: {EXCEL_PATH}")
+    print(f"Tesseract 語言資料: {TESSDATA_DIR}")
+    app.run(host="0.0.0.0", port=5000, debug=True)
