@@ -58,24 +58,32 @@ _tessdata_ready = False
 _tessdata_error = None
 
 def ensure_tessdata():
-    """背景下載中文 OCR 語言資料，不阻塞啟動"""
+    """背景下載 OCR 語言資料（eng + chi_tra）"""
     global _tessdata_ready, _tessdata_error
-    chi_tra = TESSDATA_DIR / "chi_tra.traineddata"
-    if chi_tra.exists():
-        os.environ["TESSDATA_PREFIX"] = str(TESSDATA_DIR)
-        _tessdata_ready = True
-        return
     TESSDATA_DIR.mkdir(parents=True, exist_ok=True)
-    print("正在背景下載中文 OCR 語言資料（約 56MB）...")
-    try:
-        url = "https://github.com/tesseract-ocr/tessdata/raw/main/chi_tra.traineddata"
-        urllib.request.urlretrieve(url, chi_tra)
-        os.environ["TESSDATA_PREFIX"] = str(TESSDATA_DIR)
+    os.environ["TESSDATA_PREFIX"] = str(TESSDATA_DIR)
+
+    files = {
+        "eng.traineddata": "https://github.com/tesseract-ocr/tessdata/raw/main/eng.traineddata",
+        "chi_tra.traineddata": "https://github.com/tesseract-ocr/tessdata/raw/main/chi_tra.traineddata",
+    }
+    for name, url in files.items():
+        dest = TESSDATA_DIR / name
+        if dest.exists():
+            continue
+        log(f"正在下載 {name}...")
+        try:
+            urllib.request.urlretrieve(url, dest)
+            log(f"{name} 下載完成")
+        except Exception as e:
+            log(f"下載 {name} 失敗：{e}")
+            _tessdata_error = str(e)
+
+    if (TESSDATA_DIR / "eng.traineddata").exists():
         _tessdata_ready = True
-        print("tessdata 下載完成")
-    except Exception as e:
-        _tessdata_error = str(e)
-        print(f"下載 tessdata 失敗：{e}")
+        log("tessdata 就緒")
+    else:
+        log("eng.traineddata 缺失，OCR 將失敗")
 
 # 背景啟動下載，讓服務先可回應
 threading.Thread(target=ensure_tessdata, daemon=True).start()
