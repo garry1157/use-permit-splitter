@@ -445,7 +445,7 @@ def extract_english_building(text: str) -> str:
 
 
 def extract_permit_info(front_text: str, back_text: str, building_lookup: dict = None) -> dict:
-    """從正反面 OCR 文字抽出資料（英文模型）"""
+    """從正反面 OCR 文字抽出資料（英文模型，寬鬆匹配）"""
     info = {
         "location_id": "",
         "lift_no": "",
@@ -455,15 +455,26 @@ def extract_permit_info(front_text: str, back_text: str, building_lookup: dict =
         "five_year": "",
     }
 
-    # Location ID
-    loc_m = re.search(r"(\d{6,7})\s*[-–—]\s*(\d{3})", front_text)
+    # 把多個空白合併，方便匹配
+    front = re.sub(r"\s+", " ", front_text)
+    back = re.sub(r"\s+", " ", back_text)
+
+    # Location ID（允許中間有空格或奇怪字元）
+    loc_m = re.search(r"(\d{6,7})\s*[-–—_ ]\s*(\d{3})", front)
     if loc_m:
         info["location_id"] = f"{loc_m.group(1)}-{loc_m.group(2)}"
 
-    # Lift No
-    lift_m = re.search(r"(?:Lift\s*No\.?|No\.?)\s*[:\.]?\s*([A-Z]?\d{1,3})", front_text, re.I)
-    if lift_m:
-        info["lift_no"] = lift_m.group(1).strip()
+    # Lift No（多種寫法）
+    lift_patterns = [
+        r"Lift\s*No\.?\s*[:\.]?\s*([A-Z]?\d{1,3})",
+        r"No\.?\s*[:\.]?\s*([A-Z]?\d{1,3})",
+        r"Lift\s*([A-Z]?\d{1,3})",
+    ]
+    for pat in lift_patterns:
+        m = re.search(pat, front, re.I)
+        if m:
+            info["lift_no"] = m.group(1).strip()
+            break
 
     # 大廈名稱：優先從 Excel 查
     if building_lookup and info["location_id"]:
@@ -473,10 +484,13 @@ def extract_permit_info(front_text: str, back_text: str, building_lookup: dict =
 
     # 找不到才用英文名
     if not info["building"]:
-        info["building"] = extract_english_building(front_text)
+        info["building"] = extract_english_building(front)
 
-    # 日期
-    date_matches = list(re.finditer(r"(\d{1,2})\s*[/\-]\s*(\d{1,2})\s*[/\-]\s*(\d{4})", front_text))
+    # 日期（允許 / - . 或空格）
+    date_matches = list(re.finditer(
+        r"(\d{1,2})\s*[/\-\.]\s*(\d{1,2})\s*[/\-\.]\s*(\d{4})",
+        front
+    ))
     dates = []
     for m in date_matches:
         try:
@@ -494,9 +508,12 @@ def extract_permit_info(front_text: str, back_text: str, building_lookup: dict =
         info["issue_year"] = dates[0][:4]
 
     # 5年檢（背面）
-    five = parse_date_from_text(back_text)
+    five = parse_date_from_text(back)
     if five:
         info["five_year"] = five
+
+    # Debug：印出抽到的結果
+    print(f"[EXTRACT] loc={info['location_id']} lift={info['lift_no']} building={info['building'][:30] if info['building'] else ''} expiry={info['expiry']}")
 
     return info
 
@@ -579,6 +596,7 @@ def process_pdf(pdf_path: str, original_name: str, progress_cb=None, building_lo
 
         # OCR（英文模型）
         texts = ocr_pages(pdf_path, [i, i + 1])
+        print(f"[OCR RAW front] {texts[0][:200].replace(chr(10), ' ')}")
         info = extract_permit_info(texts[0], texts[1], building_lookup)
 
         # 命名
@@ -716,7 +734,12 @@ def process_job(job_id, saved_files):
                 gc.collect()
 
         if not all_permits:
-            save_job(job_id, {"status": "error", "progress": 100, "error": "未能從 PDF 中識別出任何准用證"})
+            # 即使沒抽到完整資料，也嘗試用檔名繼續（方便 debug）
+            save_job(job_id, {
+                "status": "error",
+                "progress": 100,
+                "error": "未能識別出准用證。請查看 Render Logs 中的 [OCR RAW] 與 [EXTRACT] 輸出。"
+            })
             return
 
         save_job(job_id, {"status": "running", "progress": 88, "message": "正在更新 Excel…", "detail": ""})
