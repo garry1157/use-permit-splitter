@@ -392,10 +392,10 @@ def ocr_pages(pdf_path: str, page_indices: list[int]) -> list[str]:
             img = img.resize((900, int(h * 900 / w)))
         t_resize = time.time() - t0
 
-        # 只用中文模型（較快），並用快速模式
+        # 只用英文模型（快 3–5 倍）
         text = pytesseract.image_to_string(
             img,
-            lang="chi_tra",           # 只用中文，速度明顯較快
+            lang="eng",
             config="--psm 6 --oem 1",
         )
         t_ocr = time.time() - t0
@@ -408,8 +408,43 @@ def ocr_pages(pdf_path: str, page_indices: list[int]) -> list[str]:
     return texts
 
 
-def extract_permit_info(front_text: str, back_text: str) -> dict:
-    """從正反面 OCR 文字抽出資料"""
+def get_building_lookup() -> dict:
+    """從 Excel 建立 Location ID → 大廈名稱 對照"""
+    lookup = {}
+    if not EXCEL_PATH.exists():
+        return lookup
+    try:
+        wb = load_workbook(EXCEL_PATH, read_only=True, data_only=True)
+        ws = wb["Master list"]
+        for row in range(3, ws.max_row + 1):
+            loc = ws.cell(row, 14).value  # N
+            building = ws.cell(row, 9).value  # I
+            if loc and building:
+                norm = normalize_location_id(str(loc))
+                if norm:
+                    lookup[norm] = str(building).strip()
+        wb.close()
+    except Exception as e:
+        print(f"讀取大廈對照失敗: {e}")
+    return lookup
+
+
+def extract_english_building(text: str) -> str:
+    """從英文 OCR 文字抽出大廈名稱"""
+    # 常見模式：CHUNG KING MANSIONS, ...
+    m = re.search(
+        r"([A-Z][A-Z0-9\s\-]{3,40}(?:MANSIONS|BUILDING|CENTRE|CENTER|PLAZA|TOWER|HOUSE|COURT|GARDEN|ESTATE))",
+        text,
+        re.I,
+    )
+    if m:
+        name = re.sub(r"\s+", " ", m.group(1)).strip().title()
+        return name
+    return ""
+
+
+def extract_permit_info(front_text: str, back_text: str, building_lookup: dict = None) -> dict:
+    """從正反面 OCR 文字抽出資料（英文模型）"""
     info = {
         "location_id": "",
         "lift_no": "",
@@ -419,25 +454,28 @@ def extract_permit_info(front_text: str, back_text: str) -> dict:
         "five_year": "",
     }
 
-    # 清理中文標籤的空格，方便匹配
-    front_clean = re.sub(r"([\u4e00-\u9fff])\s+([\u4e00-\u9fff])", r"\1\2", front_text)
-    front_clean = re.sub(r"([\u4e00-\u9fff])\s+([\u4e00-\u9fff])", r"\1\2", front_clean)
-
     # Location ID
-    loc_m = re.search(r"(\d{6,7})\s*[-－﹣–—]\s*(\d{3})", front_text)
+    loc_m = re.search(r"(\d{6,7})\s*[-–—]\s*(\d{3})", front_text)
     if loc_m:
         info["location_id"] = f"{loc_m.group(1)}-{loc_m.group(2)}"
 
     # Lift No
-    lift_m = re.search(r"(?:升降機編號|Lift\s*No\.?|機號)[^\dA-Z]*([A-Z]?\d{1,3})", front_clean, re.I)
+    lift_m = re.search(r"(?:Lift\s*No\.?|No\.?)\s*[:\.]?\s*([A-Z]?\d{1,3})", front_text, re.I)
     if lift_m:
         info["lift_no"] = lift_m.group(1).strip()
 
-    # 大廈名稱
-    info["building"] = extract_building_name(front_text)
+    # 大廈名稱：優先從 Excel 查
+    if building_lookup and info["location_id"]:
+        norm = normalize_location_id(info["location_id"])
+        if norm in building_lookup:
+            info["building"] = building_lookup[norm]
 
-    # 日期 - 更寬鬆的匹配（允許中間有奇怪字元）
-    date_matches = list(re.finditer(r"(\d{1,2})\s*[^0-9A-Za-z\u4e00-\u9fff]{0,3}\s*(\d{1,2})\s*[^0-9A-Za-z\u4e00-\u9fff]{0,3}\s*(\d{4})", front_text))
+    # 找不到才用英文名
+    if not info["building"]:
+        info["building"] = extract_english_building(front_text)
+
+    # 日期
+    date_matches = list(re.finditer(r"(\d{1,2})\s*[/\-]\s*(\d{1,2})\s*[/\-]\s*(\d{4})", front_text))
     dates = []
     for m in date_matches:
         try:
@@ -454,14 +492,10 @@ def extract_permit_info(front_text: str, back_text: str) -> dict:
         info["expiry"] = dates[0]
         info["issue_year"] = dates[0][:4]
 
-    # 5年檢
+    # 5年檢（背面）
     five = parse_date_from_text(back_text)
     if five:
         info["five_year"] = five
-    else:
-        m = re.search(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})", back_text)
-        if m:
-            info["five_year"] = f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
 
     return info
 
@@ -522,12 +556,15 @@ def update_excel(permits: list[dict], upload_date: date) -> list[dict]:
     return results
 
 
-def process_pdf(pdf_path: str, original_name: str, progress_cb=None) -> tuple[list[dict], list[tuple[str, bytes]]]:
+def process_pdf(pdf_path: str, original_name: str, progress_cb=None, building_lookup=None) -> tuple[list[dict], list[tuple[str, bytes]]]:
     """處理一個 PDF（低記憶體）"""
     reader = PdfReader(pdf_path)
     total_pages = len(reader.pages)
     permits = []
     pdf_files = []
+
+    if building_lookup is None:
+        building_lookup = get_building_lookup()
 
     num_permits = total_pages // 2
     for n, i in enumerate(range(0, total_pages - 1, 2)):
@@ -539,9 +576,9 @@ def process_pdf(pdf_path: str, original_name: str, progress_cb=None) -> tuple[li
         writer.add_page(reader.pages[i])
         writer.add_page(reader.pages[i + 1])
 
-        # OCR（低記憶體）
+        # OCR（英文模型）
         texts = ocr_pages(pdf_path, [i, i + 1])
-        info = extract_permit_info(texts[0], texts[1])
+        info = extract_permit_info(texts[0], texts[1], building_lookup)
 
         # 命名
         year = info["issue_year"] or "XXXX"
@@ -642,6 +679,7 @@ def process_job(job_id, saved_files):
         all_permits = []
         all_pdfs = []
         upload_date = date.today()
+        building_lookup = get_building_lookup()  # 一次載入
 
         for idx, (label, batch_path) in enumerate(all_batches):
             base_pct = 5 + int(75 * idx / max(total_batches, 1))
