@@ -136,10 +136,11 @@ HTML = """
       <strong>功能說明：</strong><br>
       1. 上傳掃描的准用證 PDF（每份准用證 2 頁）<br>
       2. 自動分割、命名（例：<code>2026 重慶大廈L1.pdf</code>）<br>
-      3. 用 Location ID 更新 Excel 的 O、P、S 欄（S = 今日上傳日期）<br>
-      4. 找不到的 Location ID 會在最底新增一列（只填 I、J、N、O、P、S）<br>
-      5. Excel 會一直累積保存，不會每次重置<br>
-      6. 下載 ZIP（所有分割 PDF + 更新後的 Excel）
+      3. 大檔會<strong>自動分批</strong>處理（每批約 10 頁），避免記憶體不足<br>
+      4. 用 Location ID 更新 Excel 的 O、P、S 欄（S = 今日上傳日期）<br>
+      5. 找不到的 Location ID 會在最底新增一列（只填 I、J、N、O、P、S）<br>
+      6. Excel 會一直累積保存，不會每次重置<br>
+      7. 下載 ZIP（所有分割 PDF + 更新後的 Excel）
     </div>
 
     <script>
@@ -581,43 +582,85 @@ def load_job(job_id):
     return None
 
 
-def process_job(job_id, saved_files):
-    """背景處理工作"""
-    try:
-        save_job(job_id, {"status": "running", "progress": 5, "message": "開始處理…", "detail": ""})
+def split_pdf_into_batches(pdf_path: str, pages_per_batch: int = 10) -> list[str]:
+    """把大 PDF 拆成多個小批次檔案（每批約 10 頁），回傳臨時檔路徑列表"""
+    reader = PdfReader(pdf_path)
+    total = len(reader.pages)
+    if total <= pages_per_batch:
+        return [pdf_path]
 
+    batch_paths = []
+    for start in range(0, total, pages_per_batch):
+        end = min(start + pages_per_batch, total)
+        # 確保偶數頁（每份准用證 2 頁）
+        if (end - start) % 2 == 1 and end < total:
+            end -= 1
+        if end <= start:
+            continue
+        writer = PdfWriter()
+        for p in range(start, end):
+            writer.add_page(reader.pages[p])
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".pdf")
+        writer.write(tmp)
+        tmp.close()
+        batch_paths.append(tmp.name)
+        del writer
+    return batch_paths
+
+
+def process_job(job_id, saved_files):
+    """背景處理工作（自動分批）"""
+    try:
+        save_job(job_id, {"status": "running", "progress": 2, "message": "分析檔案並分批…", "detail": ""})
+
+        # 先把所有大檔拆成小批次
+        all_batches = []  # [(display_name, path), ...]
+        for orig_name, tmp_path in saved_files:
+            batches = split_pdf_into_batches(tmp_path, pages_per_batch=10)
+            for i, bp in enumerate(batches):
+                label = f"{orig_name} (批次 {i+1}/{len(batches)})" if len(batches) > 1 else orig_name
+                all_batches.append((label, bp))
+            # 如果拆過，原始檔可以刪
+            if len(batches) > 1 and batches[0] != tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except Exception:
+                    pass
+
+        total_batches = len(all_batches)
         all_permits = []
         all_pdfs = []
-        total_files = len(saved_files)
         upload_date = date.today()
 
-        for idx, (orig_name, tmp_path) in enumerate(saved_files):
-            pct = 10 + int(70 * idx / max(total_files, 1))
+        for idx, (label, batch_path) in enumerate(all_batches):
+            base_pct = 5 + int(75 * idx / max(total_batches, 1))
             save_job(job_id, {
                 "status": "running",
-                "progress": pct,
-                "message": f"正在處理第 {idx+1}/{total_files} 個檔案",
-                "detail": orig_name
+                "progress": base_pct,
+                "message": f"正在處理批次 {idx+1}/{total_batches}",
+                "detail": label
             })
 
             try:
-                def progress_cb(current, total):
-                    pct = 10 + int(70 * (idx + current / max(total, 1)) / max(total_files, 1))
+                def progress_cb(current, total, _idx=idx, _label=label):
+                    pct = 5 + int(75 * (_idx + current / max(total, 1)) / max(total_batches, 1))
                     save_job(job_id, {
                         "status": "running",
-                        "progress": min(pct, 84),
-                        "message": f"檔案 {idx+1}/{total_files}：第 {current+1}/{total} 份准用證",
-                        "detail": orig_name
+                        "progress": min(pct, 82),
+                        "message": f"批次 { _idx+1}/{total_batches}：第 {current+1}/{total} 份",
+                        "detail": _label
                     })
 
-                permits, pdfs = process_pdf(tmp_path, orig_name, progress_cb)
+                permits, pdfs = process_pdf(batch_path, label, progress_cb)
                 all_permits.extend(permits)
                 all_pdfs.extend(pdfs)
             except Exception as e:
-                print(f"處理 {orig_name} 失敗: {e}")
+                print(f"處理 {label} 失敗: {e}")
             finally:
+                # 刪除批次臨時檔
                 try:
-                    os.unlink(tmp_path)
+                    if batch_path not in [p for _, p in saved_files]:
+                        os.unlink(batch_path)
                 except Exception:
                     pass
                 gc.collect()
@@ -626,7 +669,7 @@ def process_job(job_id, saved_files):
             save_job(job_id, {"status": "error", "progress": 100, "error": "未能從 PDF 中識別出任何准用證"})
             return
 
-        save_job(job_id, {"status": "running", "progress": 85, "message": "正在更新 Excel…", "detail": ""})
+        save_job(job_id, {"status": "running", "progress": 88, "message": "正在更新 Excel…", "detail": ""})
         updated = update_excel(all_permits, upload_date)
 
         # 儲存結果
@@ -641,7 +684,7 @@ def process_job(job_id, saved_files):
         save_job(job_id, {
             "status": "done",
             "progress": 100,
-            "message": f"完成！共處理 {len(updated)} 份准用證",
+            "message": f"完成！共處理 {len(updated)} 份准用證（已自動分 {total_batches} 批）",
             "results": updated,
             "session_id": job_id
         })
