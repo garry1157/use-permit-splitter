@@ -3,6 +3,7 @@ services:
     name: use-permit-splitter
     runtime: docker
     plan: free
+    healthCheckPath: /health
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.0

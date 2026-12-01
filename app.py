@@ -38,21 +38,32 @@ EXCEL_PATH = DATA_DIR / "master.xlsx"
 import urllib.request
 
 def ensure_tessdata():
-    """確保中文 OCR 語言資料存在，若沒有就下載"""
+    """確保中文 OCR 語言資料存在，若沒有就下載（不阻塞啟動太久）"""
     chi_tra = TESSDATA_DIR / "chi_tra.traineddata"
-    if not chi_tra.exists():
-        TESSDATA_DIR.mkdir(parents=True, exist_ok=True)
-        print("正在下載中文 OCR 語言資料（約 56MB）...")
+    if chi_tra.exists():
+        os.environ["TESSDATA_PREFIX"] = str(TESSDATA_DIR)
+        return
+    TESSDATA_DIR.mkdir(parents=True, exist_ok=True)
+    print("正在下載中文 OCR 語言資料（約 56MB）...")
+    try:
         url = "https://github.com/tesseract-ocr/tessdata/raw/main/chi_tra.traineddata"
         urllib.request.urlretrieve(url, chi_tra)
         print("下載完成")
-    os.environ["TESSDATA_PREFIX"] = str(TESSDATA_DIR)
+        os.environ["TESSDATA_PREFIX"] = str(TESSDATA_DIR)
+    except Exception as e:
+        print(f"下載 tessdata 失敗（稍後重試）：{e}")
 
+# 啟動時嘗試下載，但不讓失敗阻止服務啟動
 ensure_tessdata()
 
 app = Flask(__name__)
 app.secret_key = "permit-split-key-2026"
 app.config["MAX_CONTENT_LENGTH"] = 200 * 1024 * 1024  # 200MB
+
+# 健康檢查（Render 需要）
+@app.route("/health")
+def health():
+    return "ok", 200
 
 # ============================================================
 # HTML 模板
@@ -528,6 +539,8 @@ def download_excel():
 
 
 if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 5000))
     print(f"Excel 路徑: {EXCEL_PATH}")
     print(f"Tesseract 語言資料: {TESSDATA_DIR}")
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    print(f"Listening on port {port}")
+    app.run(host="0.0.0.0", port=port, debug=False)

@@ -18,4 +18,5 @@ RUN mkdir -p data tessdata uploads
 
 EXPOSE 5000
 
-CMD ["python", "app.py"]
+# 使用 gunicorn，並讀取 Render 的 PORT
+CMD ["sh", "-c", "gunicorn --bind 0.0.0.0:${PORT:-5000} --workers 1 --timeout 120 app:app"]
