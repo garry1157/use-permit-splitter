@@ -362,6 +362,7 @@ def parse_date_from_text(text: str) -> str | None:
 
 
 import time
+import gc
 
 def ocr_pages(pdf_path: str, page_indices: list[int]) -> list[str]:
     """對指定頁面做 OCR（低記憶體 + 計時）"""
