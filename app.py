@@ -596,7 +596,7 @@ def process_pdf(pdf_path: str, original_name: str, progress_cb=None, building_lo
 
         # OCR（英文模型）
         texts = ocr_pages(pdf_path, [i, i + 1])
-        print(f"[OCR RAW front] {texts[0][:200].replace(chr(10), ' ')}")
+        log(f"[OCR RAW front] {texts[0][:300].replace(chr(10), ' ')}")
         info = extract_permit_info(texts[0], texts[1], building_lookup)
 
         # 命名
