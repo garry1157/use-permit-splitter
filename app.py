@@ -620,6 +620,10 @@ def process_pdf(pdf_path: str, original_name: str, progress_cb=None, building_lo
         info["filename"] = filename
         permits.append(info)
 
+        # 即使資料不完整也保留（方便 debug）
+        if not info.get("location_id") and not info.get("lift_no"):
+            print(f"[WARN] 資料不完整，仍產出檔案: {filename}")
+
         # 釋放
         del writer, texts, info
         gc.collect()
