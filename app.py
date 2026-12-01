@@ -700,7 +700,7 @@ def process_job(job_id, saved_files):
                         "detail": _label
                     })
 
-                permits, pdfs = process_pdf(batch_path, label, progress_cb)
+                permits, pdfs = process_pdf(batch_path, label, progress_cb, building_lookup)
                 all_permits.extend(permits)
                 all_pdfs.extend(pdfs)
             except Exception as e:
