@@ -773,16 +773,28 @@ def process_job(job_id, saved_files):
                 gc.collect()
 
         if not all_permits:
-            # 即使沒抽到完整資料，也嘗試用檔名繼續（方便 debug）
             save_job(job_id, {
                 "status": "error",
                 "progress": 100,
-                "error": "未能識別出准用證。請查看 Render Logs 中的 [OCR RAW] 與 [EXTRACT] 輸出。"
+                "error": "未能識別出准用證。"
             })
             return
 
-        save_job(job_id, {"status": "running", "progress": 88, "message": "正在更新 Excel…", "detail": ""})
-        updated = update_excel(all_permits, upload_date)
+        # Excel 更新（有就更新，沒有就跳過）
+        excel_updated = False
+        if EXCEL_PATH.exists():
+            save_job(job_id, {"status": "running", "progress": 88, "message": "正在更新 Excel…", "detail": ""})
+            try:
+                updated = update_excel(all_permits, upload_date)
+                excel_updated = True
+            except Exception as e:
+                log(f"[EXCEL] 更新失敗，跳過: {e}")
+                updated = all_permits
+        else:
+            log("[EXCEL] 沒有 master.xlsx，跳過更新")
+            updated = all_permits
+            for p in updated:
+                p["status"] = "僅分割（無 Excel）"
 
         # 儲存結果
         session_dir = UPLOAD_DIR / job_id
@@ -790,13 +802,21 @@ def process_job(job_id, saved_files):
         for name, data in all_pdfs:
             (session_dir / name).write_bytes(data)
 
-        import shutil
-        shutil.copy(EXCEL_PATH, session_dir / "准用證到期日及預檢表提交日期_已更新.xlsx")
+        # 有 Excel 才複製進 ZIP
+        if excel_updated and EXCEL_PATH.exists():
+            import shutil
+            shutil.copy(EXCEL_PATH, session_dir / "准用證到期日及預檢表提交日期_已更新.xlsx")
+
+        msg = f"完成！共處理 {len(updated)} 份准用證"
+        if excel_updated:
+            msg += f"（已更新 Excel，分 {total_batches} 批）"
+        else:
+            msg += f"（僅分割 PDF，無 Excel，分 {total_batches} 批）"
 
         save_job(job_id, {
             "status": "done",
             "progress": 100,
-            "message": f"完成！共處理 {len(updated)} 份准用證（已自動分 {total_batches} 批）",
+            "message": msg,
             "results": updated,
             "session_id": job_id
         })
@@ -817,10 +837,6 @@ def index():
 
 @app.route("/start", methods=["POST"])
 def start_job():
-    # 先檢查 Excel 是否存在（避免跑完 OCR 才發現）
-    if not EXCEL_PATH.exists():
-        return jsonify({"error": "尚未上傳初始 Excel。請先在上方上傳 Excel 檔案，再處理 PDF。"}), 400
-
     files = request.files.getlist("pdfs")
     if not files or all(f.filename == "" for f in files):
         return jsonify({"error": "請選擇至少一個 PDF 檔案"}), 400
