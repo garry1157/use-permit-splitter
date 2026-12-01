@@ -46,6 +46,13 @@ jobs_lock = Lock()
 
 import urllib.request
 import threading
+import time
+import gc
+import sys
+
+def log(msg):
+    """強制輸出到 stdout（Render Logs 可見）"""
+    print(msg, flush=True)
 
 _tessdata_ready = False
 _tessdata_error = None
@@ -682,6 +689,7 @@ def split_pdf_into_batches(pdf_path: str, pages_per_batch: int = 10) -> list[str
 def process_job(job_id, saved_files):
     """背景處理工作（自動分批）"""
     try:
+        log(f"[JOB] 開始處理 job={job_id} files={len(saved_files)}")
         save_job(job_id, {"status": "running", "progress": 2, "message": "分析檔案並分批…", "detail": ""})
 
         # 先把所有大檔拆成小批次
