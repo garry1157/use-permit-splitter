@@ -799,13 +799,23 @@ def process_job(job_id, saved_files):
         # 儲存結果
         session_dir = UPLOAD_DIR / job_id
         session_dir.mkdir(exist_ok=True)
+        log(f"[SAVE] 準備寫入 {len(all_pdfs)} 個 PDF 到 {session_dir}")
+        written = 0
         for name, data in all_pdfs:
-            (session_dir / name).write_bytes(data)
+            if not data:
+                log(f"[SAVE] 跳過空檔案: {name}")
+                continue
+            # 清理檔名
+            safe_name = re.sub(r'[\\/:*?"<>|]', "_", name)
+            (session_dir / safe_name).write_bytes(data)
+            written += 1
+        log(f"[SAVE] 已寫入 {written} 個檔案")
 
         # 有 Excel 才複製進 ZIP
         if excel_updated and EXCEL_PATH.exists():
             import shutil
             shutil.copy(EXCEL_PATH, session_dir / "准用證到期日及預檢表提交日期_已更新.xlsx")
+            log("[SAVE] 已複製 Excel")
 
         msg = f"完成！共處理 {len(updated)} 份准用證"
         if excel_updated:
@@ -875,13 +885,22 @@ def job_status(job_id):
 def download_zip(job_id):
     session_dir = UPLOAD_DIR / job_id
     if not session_dir.exists():
+        log(f"[DOWNLOAD] 目錄不存在: {session_dir}")
         flash("結果已過期或不存在", "error")
+        return redirect(url_for("index"))
+
+    files = list(session_dir.iterdir())
+    log(f"[DOWNLOAD] job={job_id} 找到 {len(files)} 個檔案")
+    if not files:
+        flash("ZIP 內沒有檔案", "error")
         return redirect(url_for("index"))
 
     zip_buf = io.BytesIO()
     with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for p in session_dir.iterdir():
-            zf.write(p, p.name)
+        for p in files:
+            if p.is_file():
+                zf.write(p, p.name)
+                log(f"[DOWNLOAD] 加入 {p.name} ({p.stat().st_size} bytes)")
     zip_buf.seek(0)
 
     return send_file(
