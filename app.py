@@ -361,37 +361,48 @@ def parse_date_from_text(text: str) -> str | None:
     return None
 
 
-import gc
+import time
 
 def ocr_pages(pdf_path: str, page_indices: list[int]) -> list[str]:
-    """對指定頁面做 OCR（低記憶體模式）"""
+    """對指定頁面做 OCR（低記憶體 + 計時）"""
     texts = []
     for idx in page_indices:
-        page_num = idx + 1  # 1-based
-        # 低 DPI + 單頁處理，減少記憶體
+        page_num = idx + 1
+        t0 = time.time()
+
+        # 低 DPI + 單頁
         images = convert_from_path(
             pdf_path,
             first_page=page_num,
             last_page=page_num,
-            dpi=120,
+            dpi=100,          # 再降低
             thread_count=1,
             grayscale=True,
         )
+        t_convert = time.time() - t0
+
         if not images:
             texts.append("")
             continue
+
         img = images[0]
-        # 縮小圖片以加快速度與減記憶體
         w, h = img.size
-        if w > 1200:
-            img = img.resize((1200, int(h * 1200 / w)))
+        # 更積極縮小
+        if w > 900:
+            img = img.resize((900, int(h * 900 / w)))
+        t_resize = time.time() - t0
+
+        # 只用中文模型（較快），並用快速模式
         text = pytesseract.image_to_string(
             img,
-            lang="chi_tra+eng",
+            lang="chi_tra",           # 只用中文，速度明顯較快
             config="--psm 6 --oem 1",
         )
+        t_ocr = time.time() - t0
+
+        print(f"[OCR] page {page_num}: convert={t_convert:.1f}s resize={t_resize-t_convert:.1f}s ocr={t_ocr-t_resize:.1f}s total={t_ocr:.1f}s size={img.size}")
+
         texts.append(text)
-        # 立刻釋放
         del img, images
         gc.collect()
     return texts
