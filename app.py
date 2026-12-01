@@ -12,10 +12,13 @@ import re
 import io
 import zipfile
 import tempfile
+import json
+import uuid
 from datetime import datetime, date
 from pathlib import Path
+from threading import Thread, Lock
 
-from flask import Flask, request, send_file, render_template_string, flash, redirect, url_for
+from flask import Flask, request, send_file, render_template_string, flash, redirect, url_for, jsonify
 from werkzeug.utils import secure_filename
 from pypdf import PdfReader, PdfWriter
 from pdf2image import convert_from_path
@@ -30,10 +33,16 @@ BASE_DIR = Path(__file__).parent
 DATA_DIR = BASE_DIR / "data"
 TESSDATA_DIR = BASE_DIR / "tessdata"
 UPLOAD_DIR = BASE_DIR / "uploads"
+JOBS_DIR = BASE_DIR / "jobs"
 DATA_DIR.mkdir(exist_ok=True)
 UPLOAD_DIR.mkdir(exist_ok=True)
+JOBS_DIR.mkdir(exist_ok=True)
 
 EXCEL_PATH = DATA_DIR / "master.xlsx"
+
+# 工作狀態儲存（記憶體 + 檔案）
+jobs = {}
+jobs_lock = Lock()
 
 import urllib.request
 import threading
@@ -167,52 +176,110 @@ HTML = """
         <input type="file" name="pdfs" accept=".pdf" multiple required>
         <br>
         <button type="submit" id="submit-btn">開始處理</button>
-        <div id="loading" style="display:none; margin-top:16px; color:#1a73e8;">
-          ⏳ 處理中，請稍候…<br>
-          <span style="font-size:13px;color:#666;">OCR 掃描需要時間（每份准用證約 20–40 秒），請勿關閉頁面</span>
-        </div>
       </div>
     </form>
+
+    <div id="progress-box" style="display:none; margin:20px 0;">
+      <div style="background:#e8f0fe; padding:16px; border-radius:8px;">
+        <div id="progress-text">準備中…</div>
+        <div style="background:#ddd; border-radius:6px; height:20px; margin-top:10px; overflow:hidden;">
+          <div id="progress-bar" style="background:#1a73e8; height:100%; width:0%; transition:width 0.3s;"></div>
+        </div>
+        <div id="progress-detail" style="font-size:13px; color:#555; margin-top:8px;"></div>
+      </div>
+    </div>
+
+    <div id="result-box" style="display:none;">
+      <h2>本次處理結果</h2>
+      <div id="result-table"></div>
+      <div class="actions">
+        <a class="btn" id="download-link" href="#">下載本次 ZIP（PDF + Excel）</a>
+      </div>
+    </div>
+
     <script>
-    document.getElementById('pdf-form').addEventListener('submit', function() {
-      document.getElementById('submit-btn').disabled = true;
-      document.getElementById('submit-btn').textContent = '處理中…';
-      document.getElementById('loading').style.display = 'block';
+    const form = document.getElementById('pdf-form');
+    const progressBox = document.getElementById('progress-box');
+    const progressText = document.getElementById('progress-text');
+    const progressBar = document.getElementById('progress-bar');
+    const progressDetail = document.getElementById('progress-detail');
+    const resultBox = document.getElementById('result-box');
+    const resultTable = document.getElementById('result-table');
+    const downloadLink = document.getElementById('download-link');
+    const submitBtn = document.getElementById('submit-btn');
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      submitBtn.disabled = true;
+      submitBtn.textContent = '上傳中…';
+      progressBox.style.display = 'block';
+      resultBox.style.display = 'none';
+      progressText.textContent = '正在上傳檔案…';
+      progressBar.style.width = '5%';
+
+      const formData = new FormData(form);
+      try {
+        const res = await fetch('/start', { method: 'POST', body: formData });
+        const data = await res.json();
+        if (!data.job_id) throw new Error(data.error || '啟動失敗');
+        pollStatus(data.job_id);
+      } catch (err) {
+        progressText.textContent = '錯誤：' + err.message;
+        submitBtn.disabled = false;
+        submitBtn.textContent = '開始處理';
+      }
     });
+
+    async function pollStatus(jobId) {
+      try {
+        const res = await fetch('/status/' + jobId);
+        const data = await res.json();
+        progressText.textContent = data.message || '處理中…';
+        progressBar.style.width = (data.progress || 0) + '%';
+        progressDetail.textContent = data.detail || '';
+
+        if (data.status === 'done') {
+          showResults(data.results, jobId);
+          submitBtn.disabled = false;
+          submitBtn.textContent = '開始處理';
+        } else if (data.status === 'error') {
+          progressText.textContent = '處理失敗：' + (data.error || '未知錯誤');
+          submitBtn.disabled = false;
+          submitBtn.textContent = '開始處理';
+        } else {
+          setTimeout(() => pollStatus(jobId), 1500);
+        }
+      } catch (err) {
+        progressText.textContent = '查詢狀態失敗，稍後重試…';
+        setTimeout(() => pollStatus(jobId), 3000);
+      }
+    }
+
+    function showResults(results, jobId) {
+      progressBox.style.display = 'none';
+      resultBox.style.display = 'block';
+      downloadLink.href = '/download-zip/' + jobId;
+
+      let html = '<table><tr><th>檔名</th><th>Location ID</th><th>大廈</th><th>機號</th><th>到期日</th><th>5年檢</th><th>狀態</th></tr>';
+      (results || []).forEach(r => {
+        html += `<tr>
+          <td>${r.filename || '-'}</td>
+          <td>${r.location_id || '-'}</td>
+          <td>${r.building || '-'}</td>
+          <td>${r.lift_no || '-'}</td>
+          <td>${r.expiry || '-'}</td>
+          <td>${r.five_year || '-'}</td>
+          <td>${r.status || '-'}</td>
+        </tr>`;
+      });
+      html += '</table>';
+      resultTable.innerHTML = html;
+    }
     </script>
 
     <div class="actions">
       <a class="btn btn-secondary" href="/download-excel">下載目前累積的 Excel</a>
     </div>
-
-    {% if results %}
-    <h2>本次處理結果</h2>
-    <table>
-      <tr>
-        <th>檔名</th>
-        <th>Location ID</th>
-        <th>大廈</th>
-        <th>機號</th>
-        <th>到期日 (O)</th>
-        <th>5年檢 (P)</th>
-        <th>狀態</th>
-      </tr>
-      {% for r in results %}
-      <tr>
-        <td>{{ r.filename }}</td>
-        <td>{{ r.location_id or '-' }}</td>
-        <td>{{ r.building or '-' }}</td>
-        <td>{{ r.lift_no or '-' }}</td>
-        <td>{{ r.expiry or '-' }}</td>
-        <td>{{ r.five_year or '-' }}</td>
-        <td>{{ r.status }}</td>
-      </tr>
-      {% endfor %}
-    </table>
-    <div class="actions">
-      <a class="btn" href="/download-zip">下載本次 ZIP（PDF + Excel）</a>
-    </div>
-    {% endif %}
   </div>
 </body>
 </html>
@@ -467,65 +534,151 @@ def process_pdf(pdf_path: str, original_name: str) -> tuple[list[dict], list[tup
 
 
 # ============================================================
-# 路由
+# 背景工作
 # ============================================================
-@app.route("/", methods=["GET", "POST"])
-def index():
-    results = None
-    if request.method == "POST":
-        files = request.files.getlist("pdfs")
-        if not files or all(f.filename == "" for f in files):
-            flash("請選擇至少一個 PDF 檔案", "error")
-            return redirect(url_for("index"))
+def save_job(job_id, data):
+    with jobs_lock:
+        jobs[job_id] = data
+        job_file = JOBS_DIR / f"{job_id}.json"
+        # 不存 results 裡太大的東西，只存狀態
+        serializable = {k: v for k, v in data.items() if k != "pdfs_data"}
+        job_file.write_text(json.dumps(serializable, ensure_ascii=False, default=str), encoding="utf-8")
+
+
+def load_job(job_id):
+    with jobs_lock:
+        if job_id in jobs:
+            return jobs[job_id]
+    job_file = JOBS_DIR / f"{job_id}.json"
+    if job_file.exists():
+        return json.loads(job_file.read_text(encoding="utf-8"))
+    return None
+
+
+def process_job(job_id, saved_files):
+    """背景處理工作"""
+    try:
+        save_job(job_id, {"status": "running", "progress": 5, "message": "開始處理…", "detail": ""})
 
         all_permits = []
         all_pdfs = []
+        total_files = len(saved_files)
         upload_date = date.today()
 
-        try:
-            for f in files:
-                if not f.filename.lower().endswith(".pdf"):
-                    continue
-                tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".pdf")
-                f.save(tmp.name)
-                tmp.close()
+        for idx, (orig_name, tmp_path) in enumerate(saved_files):
+            pct = 10 + int(70 * idx / max(total_files, 1))
+            save_job(job_id, {
+                "status": "running",
+                "progress": pct,
+                "message": f"正在處理第 {idx+1}/{total_files} 個檔案",
+                "detail": orig_name
+            })
 
-                permits, pdfs = process_pdf(tmp.name, f.filename)
+            try:
+                permits, pdfs = process_pdf(tmp_path, orig_name)
                 all_permits.extend(permits)
                 all_pdfs.extend(pdfs)
-                os.unlink(tmp.name)
+            except Exception as e:
+                print(f"處理 {orig_name} 失敗: {e}")
+            finally:
+                try:
+                    os.unlink(tmp_path)
+                except Exception:
+                    pass
 
-            if not all_permits:
-                flash("未能從 PDF 中識別出任何准用證", "error")
-                return redirect(url_for("index"))
+        if not all_permits:
+            save_job(job_id, {"status": "error", "progress": 100, "error": "未能從 PDF 中識別出任何准用證"})
+            return
 
-            # 更新 Excel（累積）
-            updated = update_excel(all_permits, upload_date)
+        save_job(job_id, {"status": "running", "progress": 85, "message": "正在更新 Excel…", "detail": ""})
+        updated = update_excel(all_permits, upload_date)
 
-            # 暫存本次結果供下載
-            session_id = datetime.now().strftime("%Y%m%d_%H%M%S")
-            session_dir = UPLOAD_DIR / session_id
-            session_dir.mkdir(exist_ok=True)
+        # 儲存結果
+        session_dir = UPLOAD_DIR / job_id
+        session_dir.mkdir(exist_ok=True)
+        for name, data in all_pdfs:
+            (session_dir / name).write_bytes(data)
 
-            # 存 PDF
-            for name, data in all_pdfs:
-                (session_dir / name).write_bytes(data)
+        import shutil
+        shutil.copy(EXCEL_PATH, session_dir / "准用證到期日及預檢表提交日期_已更新.xlsx")
 
-            # 存 Excel 副本
-            import shutil
-            shutil.copy(EXCEL_PATH, session_dir / "准用證到期日及預檢表提交日期_已更新.xlsx")
+        save_job(job_id, {
+            "status": "done",
+            "progress": 100,
+            "message": f"完成！共處理 {len(updated)} 份准用證",
+            "results": updated,
+            "session_id": job_id
+        })
 
-            # 記錄 session
-            app.config["LAST_SESSION"] = session_id
-            results = updated
-            flash(f"成功處理 {len(updated)} 份准用證，Excel 已累積更新", "success")
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        save_job(job_id, {"status": "error", "progress": 100, "error": str(e)})
 
-        except Exception as e:
-            flash(f"處理失敗：{str(e)}", "error")
-            import traceback
-            traceback.print_exc()
 
-    return render_template_string(HTML, results=results)
+# ============================================================
+# 路由
+# ============================================================
+@app.route("/")
+def index():
+    return render_template_string(HTML)
+
+
+@app.route("/start", methods=["POST"])
+def start_job():
+    files = request.files.getlist("pdfs")
+    if not files or all(f.filename == "" for f in files):
+        return jsonify({"error": "請選擇至少一個 PDF 檔案"}), 400
+
+    job_id = datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6]
+    saved_files = []
+
+    for f in files:
+        if not f.filename or not f.filename.lower().endswith(".pdf"):
+            continue
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".pdf")
+        f.save(tmp.name)
+        tmp.close()
+        saved_files.append((f.filename, tmp.name))
+
+    if not saved_files:
+        return jsonify({"error": "沒有有效的 PDF 檔案"}), 400
+
+    save_job(job_id, {"status": "queued", "progress": 0, "message": "已收到，準備處理…"})
+
+    thread = Thread(target=process_job, args=(job_id, saved_files), daemon=True)
+    thread.start()
+
+    return jsonify({"job_id": job_id})
+
+
+@app.route("/status/<job_id>")
+def job_status(job_id):
+    data = load_job(job_id)
+    if not data:
+        return jsonify({"status": "error", "error": "找不到此工作"}), 404
+    return jsonify(data)
+
+
+@app.route("/download-zip/<job_id>")
+def download_zip(job_id):
+    session_dir = UPLOAD_DIR / job_id
+    if not session_dir.exists():
+        flash("結果已過期或不存在", "error")
+        return redirect(url_for("index"))
+
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for p in session_dir.iterdir():
+            zf.write(p, p.name)
+    zip_buf.seek(0)
+
+    return send_file(
+        zip_buf,
+        as_attachment=True,
+        download_name=f"准用證分割_{job_id}.zip",
+        mimetype="application/zip",
+    )
 
 
 @app.route("/upload-excel", methods=["POST"])
@@ -540,32 +693,6 @@ def upload_excel():
     except Exception as e:
         flash(f"上傳失敗：{str(e)}", "error")
     return redirect(url_for("index"))
-
-
-@app.route("/download-zip")
-def download_zip():
-    session_id = app.config.get("LAST_SESSION")
-    if not session_id:
-        flash("沒有可下載的結果", "error")
-        return redirect(url_for("index"))
-
-    session_dir = UPLOAD_DIR / session_id
-    if not session_dir.exists():
-        flash("結果已過期", "error")
-        return redirect(url_for("index"))
-
-    zip_buf = io.BytesIO()
-    with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for p in session_dir.iterdir():
-            zf.write(p, p.name)
-    zip_buf.seek(0)
-
-    return send_file(
-        zip_buf,
-        as_attachment=True,
-        download_name=f"准用證分割_{session_id}.zip",
-        mimetype="application/zip",
-    )
 
 
 @app.route("/download-excel")

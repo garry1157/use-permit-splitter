@@ -14,7 +14,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
 
 # 建立必要資料夾
-RUN mkdir -p data tessdata uploads
+RUN mkdir -p data tessdata uploads jobs
 
 EXPOSE 5000
 
