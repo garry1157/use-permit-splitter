@@ -36,25 +36,33 @@ UPLOAD_DIR.mkdir(exist_ok=True)
 EXCEL_PATH = DATA_DIR / "master.xlsx"
 
 import urllib.request
+import threading
+
+_tessdata_ready = False
+_tessdata_error = None
 
 def ensure_tessdata():
-    """確保中文 OCR 語言資料存在，若沒有就下載（不阻塞啟動太久）"""
+    """背景下載中文 OCR 語言資料，不阻塞啟動"""
+    global _tessdata_ready, _tessdata_error
     chi_tra = TESSDATA_DIR / "chi_tra.traineddata"
     if chi_tra.exists():
         os.environ["TESSDATA_PREFIX"] = str(TESSDATA_DIR)
+        _tessdata_ready = True
         return
     TESSDATA_DIR.mkdir(parents=True, exist_ok=True)
-    print("正在下載中文 OCR 語言資料（約 56MB）...")
+    print("正在背景下載中文 OCR 語言資料（約 56MB）...")
     try:
         url = "https://github.com/tesseract-ocr/tessdata/raw/main/chi_tra.traineddata"
         urllib.request.urlretrieve(url, chi_tra)
-        print("下載完成")
         os.environ["TESSDATA_PREFIX"] = str(TESSDATA_DIR)
+        _tessdata_ready = True
+        print("tessdata 下載完成")
     except Exception as e:
-        print(f"下載 tessdata 失敗（稍後重試）：{e}")
+        _tessdata_error = str(e)
+        print(f"下載 tessdata 失敗：{e}")
 
-# 啟動時嘗試下載，但不讓失敗阻止服務啟動
-ensure_tessdata()
+# 背景啟動下載，讓服務先可回應
+threading.Thread(target=ensure_tessdata, daemon=True).start()
 
 app = Flask(__name__)
 app.secret_key = "permit-split-key-2026"
@@ -63,7 +71,8 @@ app.config["MAX_CONTENT_LENGTH"] = 200 * 1024 * 1024  # 200MB
 # 健康檢查（Render 需要）
 @app.route("/health")
 def health():
-    return "ok", 200
+    status = "ready" if _tessdata_ready else "downloading"
+    return {"status": status, "tessdata_ready": _tessdata_ready}, 200
 
 # ============================================================
 # HTML 模板
@@ -112,6 +121,8 @@ HTML = """
       {% endif %}
     {% endwith %}
 
+    <div id="ocr-status" class="info" style="display:none;"></div>
+
     <div class="info">
       <strong>功能說明：</strong><br>
       1. 上傳掃描的准用證 PDF（每份准用證 2 頁）<br>
@@ -121,6 +132,26 @@ HTML = """
       5. Excel 會一直累積保存，不會每次重置<br>
       6. 下載 ZIP（所有分割 PDF + 更新後的 Excel）
     </div>
+
+    <script>
+    async function checkStatus() {
+      try {
+        const r = await fetch('/health');
+        const d = await r.json();
+        const el = document.getElementById('ocr-status');
+        if (!d.tessdata_ready) {
+          el.style.display = 'block';
+          el.innerHTML = '⏳ 中文 OCR 資料正在下載中（約 56MB），完成後即可處理 PDF…';
+          setTimeout(checkStatus, 3000);
+        } else {
+          el.style.display = 'block';
+          el.style.background = '#e6f4ea';
+          el.innerHTML = '✅ OCR 已就緒，可以開始上傳 PDF';
+        }
+      } catch (e) {}
+    }
+    checkStatus();
+    </script>
 
     <h3>上傳 / 更換初始 Excel</h3>
     <form method="post" action="/upload-excel" enctype="multipart/form-data" style="margin-bottom: 24px;">
