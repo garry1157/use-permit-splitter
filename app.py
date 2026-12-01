@@ -145,7 +145,26 @@ HTML = """
       {% endif %}
     {% endwith %}
 
-    <div id="ocr-status" class="info" style="display:none;"></div>
+    <div id="excel-status" class="info" style="background:#fff3cd;">
+      檢查 Excel 狀態中…
+    </div>
+    <script>
+    async function checkExcel() {
+      try {
+        const r = await fetch('/excel-status');
+        const d = await r.json();
+        const el = document.getElementById('excel-status');
+        if (d.exists) {
+          el.style.background = '#e6f4ea';
+          el.innerHTML = '✅ Excel 已就緒（' + d.filename + '）';
+        } else {
+          el.style.background = '#fce8e6';
+          el.innerHTML = '⚠️ 尚未上傳 Excel。請先上傳初始 Excel，否則無法處理 PDF。';
+        }
+      } catch (e) {}
+    }
+    checkExcel();
+    </script>
 
     <div class="info">
       <strong>功能說明：</strong><br>
@@ -798,6 +817,10 @@ def index():
 
 @app.route("/start", methods=["POST"])
 def start_job():
+    # 先檢查 Excel 是否存在（避免跑完 OCR 才發現）
+    if not EXCEL_PATH.exists():
+        return jsonify({"error": "尚未上傳初始 Excel。請先在上方上傳 Excel 檔案，再處理 PDF。"}), 400
+
     files = request.files.getlist("pdfs")
     if not files or all(f.filename == "" for f in files):
         return jsonify({"error": "請選擇至少一個 PDF 檔案"}), 400
@@ -853,6 +876,16 @@ def download_zip(job_id):
     )
 
 
+@app.route("/excel-status")
+def excel_status():
+    exists = EXCEL_PATH.exists()
+    return jsonify({
+        "exists": exists,
+        "filename": "master.xlsx" if exists else None,
+        "path": str(EXCEL_PATH)
+    })
+
+
 @app.route("/upload-excel", methods=["POST"])
 def upload_excel():
     f = request.files.get("excel")
@@ -860,9 +893,12 @@ def upload_excel():
         flash("請選擇 .xlsx 檔案", "error")
         return redirect(url_for("index"))
     try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
         f.save(EXCEL_PATH)
+        log(f"[EXCEL] 已上傳並儲存到 {EXCEL_PATH}")
         flash("Excel 已上傳並設為目前累積檔案", "success")
     except Exception as e:
+        log(f"[EXCEL] 上傳失敗: {e}")
         flash(f"上傳失敗：{str(e)}", "error")
     return redirect(url_for("index"))
 
